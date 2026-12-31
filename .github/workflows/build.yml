@@ -1,4 +1,4 @@
-name: Build OpenWrt ARM64 for M4 (honk)
+name: Build OpenWrt for ARM64
 
 on:
   workflow_dispatch:
