@@ -8,9 +8,15 @@ on:
         required: true
         default: 'openwrt-25.12'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      OPENWRT_BRANCH: ${{ inputs.branch || 'openwrt-25.12' }}
     steps:
       - name: 1. 检出配置仓库
         uses: actions/checkout@v4
@@ -19,7 +25,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache cmake clang llvm lld cpio curl device-tree-compiler ecj fastjar flex gawk gettext git \
+            bzip2 ccache cmake clang llvm lld libclang-dev cpio curl device-tree-compiler ecj fastjar flex gawk gettext git \
             gnutls-dev gperf haveged help2man intltool libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
             libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz \
             mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
@@ -28,46 +34,55 @@ jobs:
 
       - name: 3. 浅克隆官方 OpenWrt 源码
         run: |
-          git clone --depth=1 -b ${{ github.event.inputs.branch || 'openwrt-25.12' }} https://github.com openwrt
+          git clone --depth=1 -b "$OPENWRT_BRANCH" https://github.com/openwrt/openwrt.git openwrt
 
       - name: 4. 挂载 daeuniverse 源并拉取 honk 源码
         working-directory: ./openwrt
         run: |
-          echo "src-git daeuniverse https://github.com" >> feeds.conf.default
+          printf '\nsrc-git daeuniverse https://github.com/daeuniverse/openwrt-packages.git\n' >> feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-          # 自动提取 Makefile 指定的版本并克隆 honk 源码
-          HONK_TAG=$(grep -oP 'HONK_GIT_TAG:=.*,\K[^)]+' feeds/daeuniverse/honk/Makefile || echo "v0.1.0-beta.8")
+          test -f feeds/daeuniverse/honk/Makefile
+          HONK_TAG=$(grep -oP '^HONK_GIT_TAG:=.*,\K[^)]+' feeds/daeuniverse/honk/Makefile | head -n1 || true)
+          HONK_TAG=${HONK_TAG:-v0.1.0-beta.8}
+          echo "honk tag: $HONK_TAG"
           git clone --depth=1 --branch "$HONK_TAG" https://github.com/daeuniverse/honk.git feeds/daeuniverse/honk/src
 
-      - name: 5. 安装 Zig 与 Rust 交叉编译工具链
+      - name: 5. 安装 Rust 工具链与 bpf-linker
         working-directory: ./openwrt/feeds/daeuniverse/honk/src
         run: |
-          # 安装 Zig (用于 musl 交叉链接)
-          ZIG_VER="0.14.1"
-          wget -q "https://ziglang.org{ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
-          tar -xf "zig-linux-x86_64-${ZIG_VER}.tar.xz"
-          sudo mv "zig-linux-x86_64-${ZIG_VER}/zig" /usr/local/bin/
-          sudo mv "zig-linux-x86_64-${ZIG_VER}/lib" /usr/local/lib/zig
-          rm -rf "zig-linux-x86_64-${ZIG_VER}"*
+          set -euo pipefail
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
 
-          # 安装 Rust 工具链与 bpf-linker
-          curl --proto '=https' --tlsv1.2 -sSf https://rustup.rs | sh -s -- -y
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          export PATH="$HOME/.cargo/bin:$PATH"
+          # 不装默认 latest，改按仓库 rust-toolchain.toml 精确安装
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          export PATH="$CARGO_BIN:$PATH"
+          echo "$CARGO_BIN" >> "$GITHUB_PATH"
 
-          rustup target add aarch64-unknown-linux-musl
-          EBPF_TC=$(grep -oP '^channel\s*=\s*"\K[^"]+' crates/honk-ebpf/rust-toolchain.toml || echo "nightly")
+          STABLE_TC=$(grep -oP '^channel\s*=\s*"\K[^"]+' rust-toolchain.toml)
+          EBPF_TC=$(grep -oP '^channel\s*=\s*"\K[^"]+' crates/honk-ebpf/rust-toolchain.toml)
+
+          rustup toolchain install "$STABLE_TC" --profile minimal
+          rustup target add --toolchain "$STABLE_TC" aarch64-unknown-linux-musl
           rustup toolchain install "$EBPF_TC" --profile minimal --component rust-src --component llvm-tools
 
-          source .github/ci/pins.env || true
-          cargo install bpf-linker --version "${BPF_LINKER_VERSION:-0.11.0}"
+          # 使用上游发布并经 SHA256 校验的预编译 bpf-linker
+          source .github/ci/pins.env
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
+            -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$CARGO_BIN"
+          bpf-linker --version
 
       - name: 6. 注入时区、BBR 与 UDP 连接跟踪优化
         working-directory: ./openwrt
         run: |
-          sed -i "s/'UTC'/'CST-8'\n\t\tset system.@system[-1].zonename='Asia\/Shanghai'/g" package/base-files/files/bin/config_generate
+          sed -i -E "s|timezone='[^']*'|timezone='CST-8'|; s|zonename='[^']*'|zonename='Asia/Shanghai'|" \
+            package/base-files/files/bin/config_generate
+          grep -q "timezone='CST-8'" package/base-files/files/bin/config_generate
+          grep -q "zonename='Asia/Shanghai'" package/base-files/files/bin/config_generate
 
           mkdir -p files/etc
           cat << 'EOF' >> files/etc/sysctl.conf
@@ -90,18 +105,23 @@ jobs:
       - name: 8. 预下载源码包与编译固件
         working-directory: ./openwrt
         run: |
-          make download -j8
-          find dl -size -1024c -exec rm -f {} \;
-          make -j$(nproc) || make -j1 V=s
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \; || true
+          make -j"$(nproc)" || make -j1 V=s
 
       - name: 9. 打包发布 ARM64 镜像
         run: |
           mkdir -p release_files
-          find openwrt/bin/targets/armsr/armv8/ -type f \( -name "*combined-efi.img.gz" -o -name "*rootfs.tar.gz" \) -exec cp {} release_files/ \;
+          find openwrt/bin/targets/armsr/armv8/ -maxdepth 1 -type f \
+            \( -name "*combined-efi.img.gz" -o -name "*rootfs.tar.gz" \) \
+            -exec cp -v {} release_files/ \;
+          ls -l release_files
+          test -n "$(ls -A release_files)"
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: armsr-m4-honk-${{ github.run_number }}
-          name: OpenWrt 25.12 ARM64 M4 (honk) #${{ github.run_number }}
+          name: "OpenWrt ${{ env.OPENWRT_BRANCH }} ARM64 M4 (honk) #${{ github.run_number }}"
           files: release_files/*
+          fail_on_unmatched_files: true
