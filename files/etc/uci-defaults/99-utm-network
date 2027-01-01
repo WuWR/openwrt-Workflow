@@ -1,0 +1,106 @@
+#!/bin/sh
+# First-boot single-NIC bridged bypass-router setup.
+# Parameters are written to /etc/utm.conf by the GitHub Actions workflow:
+#   BYPASS_IP, BYPASS_NETMASK, BYPASS_GATEWAY
+# If BYPASS_IP is empty, fall back to a DHCP client for initial access.
+
+[ -f /etc/utm.conf ] && . /etc/utm.conf
+
+eth_count=0
+for p in /sys/class/net/eth*; do
+	[ -e "$p" ] && eth_count=$((eth_count + 1))
+done
+[ "$eth_count" -gt 0 ] || exit 0
+
+ensure_globals() {
+	uci -q get network.globals >/dev/null 2>&1 || uci set network.globals='globals'
+}
+
+ensure_globals
+
+# Spread forwarding softirq across vCPUs on multi-core guests.
+cpus=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null) || cpus=1
+[ -n "$cpus" ] || cpus=1
+if [ "$cpus" -gt 1 ]; then
+	uci set network.globals.packet_steering='1'
+fi
+
+# Fixed ULA prefix: stable LAN IPv6 address for RA/RDNSS and upstream DNS config.
+uci set network.globals.ula_prefix='fd6f:7065:6e77::/48'
+
+# Single-NIC bypass router: no WAN interfaces.
+uci -q delete network.wan
+uci -q delete network.wan6
+uci -q delete network.lan6
+
+uci -q get network.lan >/dev/null 2>&1 || uci set network.lan='interface'
+landev=$(uci -q get network.lan.device)
+[ -n "$landev" ] || landev='br-lan'
+
+for opt in ipaddr netmask gateway dns ip6addr ip6gw ip6assign ip6hint proto; do
+	uci -q delete network.lan.$opt
+done
+
+if [ -n "$BYPASS_IP" ]; then
+	# Static IPv4 in the upstream LAN subnet; upstream is the only IPv4 NAT.
+	uci set network.lan.proto='static'
+	uci set network.lan.device="$landev"
+	uci set network.lan.ipaddr="$BYPASS_IP"
+	uci set network.lan.netmask="${BYPASS_NETMASK:-255.255.255.0}"
+	uci set network.lan.gateway="$BYPASS_GATEWAY"
+	uci add_list network.lan.dns='223.5.5.5'
+	uci add_list network.lan.dns='119.29.29.29'
+
+	# ULA on LAN for RA/RDNSS; public IPv6 is learned by SLAAC (accept_ra=2).
+	uci set network.lan.ip6assign='64'
+	uci set network.lan.ip6hint='1'
+
+	# IPv4 DHCP server on OpenWrt; IPv6 RA server; no OpenWrt DHCPv6 server.
+	uci set dhcp.lan.ignore='0'
+	uci set dhcp.lan.dhcpv4='server'
+	uci set dhcp.lan.dhcpv6='disabled'
+	uci set dhcp.lan.ra='server'
+	uci set dhcp.lan.ra_slaac='1'
+	uci set dhcp.lan.ra_default='2'
+	uci set dhcp.lan.ra_preference='high'
+	uci -q delete dhcp.lan.ra_flags
+	uci set dhcp.lan.start='100'
+	uci set dhcp.lan.limit='150'
+	uci set dhcp.lan.leasetime='12h'
+	uci -q delete dhcp.lan.dhcp_option
+	uci add_list dhcp.lan.dhcp_option="3,$BYPASS_IP"
+	uci add_list dhcp.lan.dhcp_option="6,$BYPASS_IP"
+
+	# LAN zone accepts forwarding between clients and upstream, no NAT here.
+	for sec in $(uci show firewall | sed -n 's/^firewall\.\([^.]*\)=zone$/\1/p'); do
+		[ "$(uci -q get "firewall.$sec.name")" = "lan" ] || continue
+		uci set "firewall.$sec.input"='ACCEPT'
+		uci set "firewall.$sec.output"='ACCEPT'
+		uci set "firewall.$sec.forward"='ACCEPT'
+		uci set "firewall.$sec.masq"='0'
+		uci -q delete "firewall.$sec.masq6"
+	done
+else
+	# Fallback: act as a DHCP client on the upstream LAN, no local DHCP/RA server.
+	uci set network.lan.proto='dhcp'
+	uci set network.lan.device="$landev"
+	uci set dhcp.lan.ignore='1'
+	uci set dhcp.lan.dhcpv4='disabled'
+	uci set dhcp.lan.dhcpv6='disabled'
+	uci set dhcp.lan.ra='disabled'
+	uci -q delete dhcp.lan.ra_default
+	uci -q delete dhcp.lan.ra_preference
+	uci -q delete dhcp.lan.ra_slaac
+	uci -q delete dhcp.lan.ra_flags
+	uci -q delete dhcp.lan.dhcp_option
+	for sec in $(uci show firewall | sed -n 's/^firewall\.\([^.]*\)=zone$/\1/p'); do
+		[ "$(uci -q get "firewall.$sec.name")" = "lan" ] || continue
+		uci set "firewall.$sec.masq"='0'
+		uci -q delete "firewall.$sec.masq6"
+	done
+fi
+
+uci commit network
+uci commit dhcp
+uci commit firewall
+exit 0

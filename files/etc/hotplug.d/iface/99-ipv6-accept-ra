@@ -1,0 +1,14 @@
+#!/bin/sh
+# Ensure IPv6 forwarding interfaces still accept Router Advertisements (SLAAC).
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ -n "$DEVICE" ] || exit 0
+
+for dev in $DEVICE; do
+	[ -e "/proc/sys/net/ipv6/conf/$dev/accept_ra" ] && \
+		echo 2 > "/proc/sys/net/ipv6/conf/$dev/accept_ra" 2>/dev/null
+	[ -e "/proc/sys/net/ipv6/conf/$dev/autoconf" ] && \
+		echo 1 > "/proc/sys/net/ipv6/conf/$dev/autoconf" 2>/dev/null
+done
+
+exit 0

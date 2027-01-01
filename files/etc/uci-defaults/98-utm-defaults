@@ -1,0 +1,16 @@
+#!/bin/sh
+# First-boot defaults: timezone and domestic NTP servers.
+
+uci set system.@system[0].timezone='CST-8'
+uci set system.@system[0].zonename='Asia/Shanghai'
+
+uci -q get system.ntp >/dev/null 2>&1 || uci set system.ntp='timeserver'
+uci set system.ntp.enabled='1'
+uci -q delete system.ntp.server
+uci add_list system.ntp.server='ntp.aliyun.com'
+uci add_list system.ntp.server='ntp1.aliyun.com'
+uci add_list system.ntp.server='ntp.tencent.com'
+uci add_list system.ntp.server='ntp1.tencent.com'
+
+uci commit system
+exit 0

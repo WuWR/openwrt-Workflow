@@ -4,9 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: 'OpenWrt 分支 (honk 需使用 openwrt-25.12 或 main)'
+        description: 'OpenWrt 分支或 tag (honk 需 openwrt-25.12 或 main；建议用稳定 tag 如 v25.12.5)'
         required: true
         default: 'openwrt-25.12'
+      bypass_ipv4:
+        description: '旁路由静态 IPv4（与上游主路由同网段；留空则回退为 DHCP 客户端模式）'
+        required: false
+        default: '192.168.1.2'
+      bypass_netmask:
+        description: '旁路由 IPv4 子网掩码'
+        required: false
+        default: '255.255.255.0'
+      bypass_gateway:
+        description: '上游主路由 IPv4 网关'
+        required: false
+        default: '192.168.1.1'
 
 permissions:
   contents: write
@@ -76,31 +88,70 @@ jobs:
           zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$CARGO_BIN"
           bpf-linker --version
 
-      - name: 6. 注入时区、BBR 与 UDP 连接跟踪优化
-        working-directory: ./openwrt
+      - name: 6. 注入镜像 overlay 与旁路由默认配置
+        env:
+          BYPASS_IPV4: ${{ inputs.bypass_ipv4 }}
+          BYPASS_NETMASK: ${{ inputs.bypass_netmask }}
+          BYPASS_GATEWAY: ${{ inputs.bypass_gateway }}
         run: |
-          sed -i -E "s|timezone='[^']*'|timezone='CST-8'|; s|zonename='[^']*'|zonename='Asia/Shanghai'|" \
-            package/base-files/files/bin/config_generate
-          grep -q "timezone='CST-8'" package/base-files/files/bin/config_generate
-          grep -q "zonename='Asia/Shanghai'" package/base-files/files/bin/config_generate
+          validate_ipv4() {
+            echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+            echo "$1" | awk -F. '{ for (i = 1; i <= 4; i++) if ($i > 255) exit 1 }'
+          }
 
-          mkdir -p files/etc
-          cat << 'EOF' >> files/etc/sysctl.conf
-          net.core.default_qdisc=fq
-          net.ipv4.tcp_congestion_control=bbr
-          net.netfilter.nf_conntrack_max=131072
-          net.netfilter.nf_conntrack_buckets=32768
-          net.netfilter.nf_conntrack_udp_timeout=60
-          net.netfilter.nf_conntrack_udp_timeout_stream=180
-          net.core.rmem_max=16777216
-          net.core.wmem_max=16777216
+          if [ -n "$BYPASS_IPV4" ]; then
+            validate_ipv4 "$BYPASS_IPV4" || { echo "invalid bypass_ipv4: $BYPASS_IPV4"; exit 1; }
+            validate_ipv4 "$BYPASS_NETMASK" || { echo "invalid bypass_netmask: $BYPASS_NETMASK"; exit 1; }
+            validate_ipv4 "$BYPASS_GATEWAY" || { echo "invalid bypass_gateway: $BYPASS_GATEWAY"; exit 1; }
+            [ "$BYPASS_IPV4" != "$BYPASS_GATEWAY" ] || { echo "bypass_ipv4 must differ from bypass_gateway"; exit 1; }
+          else
+            BYPASS_NETMASK=""
+            BYPASS_GATEWAY=""
+          fi
+
+          mkdir -p openwrt/files
+          cp -a files/. openwrt/files/
+          cat > openwrt/files/etc/utm.conf <<EOF
+          BYPASS_IP="${BYPASS_IPV4}"
+          BYPASS_NETMASK="${BYPASS_NETMASK}"
+          BYPASS_GATEWAY="${BYPASS_GATEWAY}"
           EOF
+          chmod +x openwrt/files/etc/uci-defaults/* openwrt/files/etc/hotplug.d/iface/*
+          sh -n openwrt/files/etc/uci-defaults/98-utm-defaults
+          sh -n openwrt/files/etc/uci-defaults/99-utm-network
+          sh -n openwrt/files/etc/hotplug.d/iface/99-ipv6-accept-ra
 
-      - name: 7. 应用配置并展开依赖
+      - name: 7. 应用配置、展开依赖并校验关键符号
         run: |
           cp seed.config openwrt/.config
           cd openwrt
           make defconfig
+
+          for sym in \
+            CONFIG_TARGET_ROOTFS_EXT4FS=y \
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y \
+            CONFIG_TARGET_IMAGES_GZIP=y \
+            CONFIG_TARGET_ROOTFS_TARGZ=y \
+            CONFIG_PACKAGE_honk=y \
+            CONFIG_PACKAGE_honk-geodata=y \
+            CONFIG_PACKAGE_luci-app-honk=y \
+            CONFIG_PACKAGE_vmlinux-btf-builtin=y \
+            CONFIG_PACKAGE_dnsmasq-full=y \
+            CONFIG_PACKAGE_odhcp6c=y \
+            CONFIG_PACKAGE_odhcpd-ipv6only=y \
+            CONFIG_PACKAGE_luci-proto-ipv6=y \
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn=y \
+            CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y \
+            CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y \
+            CONFIG_PACKAGE_luci-i18n-daeuniverse-zh-cn=y \
+            CONFIG_PACKAGE_luci-app-package-manager=y \
+            CONFIG_PACKAGE_ethtool=y \
+            CONFIG_PACKAGE_parted=y \
+            CONFIG_PACKAGE_resize2fs=y; do
+            grep -qx "$sym" .config || { echo "missing config symbol: $sym"; exit 1; }
+          done
+          grep -qx '# CONFIG_PACKAGE_dnsmasq is not set' .config || { echo "dnsmasq must be disabled"; exit 1; }
+          grep -qx 'CONFIG_TARGET_ROOTFS_PARTSIZE=256' .config || { echo "unexpected rootfs size"; exit 1; }
 
       - name: 8. 预下载源码包与编译固件
         working-directory: ./openwrt
@@ -109,8 +160,24 @@ jobs:
           find dl -size -1024c -exec rm -f {} \; || true
           make -j"$(nproc)" || make -j1 V=s
 
-      - name: 9. 打包发布 ARM64 镜像
+      - name: 9. 检查 rootfs 占用并打包 ARM64 镜像
         run: |
+          sq=$(find openwrt/build_dir -type f -name 'root.squashfs' -printf '%s %p\n' 2>/dev/null | sort -nr | head -n1 || true)
+          if [ -n "$sq" ]; then
+            sq_bytes=${sq%% *}
+            sq_mib=$((sq_bytes / 1024 / 1024))
+            overlay_mib=$((256 - sq_mib))
+            echo "squashfs size: ${sq_mib} MiB; estimated overlay in 256 MiB rootfs: ${overlay_mib} MiB"
+            if [ "$sq_mib" -gt 220 ]; then
+              echo "ERROR: squashfs ${sq_mib} MiB leaves less than 36 MiB overlay; increase CONFIG_TARGET_ROOTFS_PARTSIZE"
+              exit 1
+            elif [ "$overlay_mib" -lt 100 ]; then
+              echo "WARNING: overlay is only ${overlay_mib} MiB; consider increasing CONFIG_TARGET_ROOTFS_PARTSIZE"
+            fi
+          else
+            echo "WARNING: root.squashfs not found, skip size check"
+          fi
+
           mkdir -p release_files
           find openwrt/bin/targets/armsr/armv8/ -maxdepth 1 -type f \
             \( -name "*combined-efi.img.gz" -o -name "*rootfs.tar.gz" \) \
@@ -121,7 +188,7 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: armsr-m4-honk-${{ github.run_number }}
-          name: "OpenWrt ${{ env.OPENWRT_BRANCH }} ARM64 M4 (honk) #${{ github.run_number }}"
+          tag_name: armsr-honk-${{ github.run_number }}
+          name: "OpenWrt ${{ env.OPENWRT_BRANCH }} ARM64 (honk) #${{ github.run_number }}"
           files: release_files/*
           fail_on_unmatched_files: true
